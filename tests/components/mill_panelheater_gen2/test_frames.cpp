@@ -37,6 +37,7 @@ TEST(MillPanelHeaterGen2Test, NoRestoreDoesNotSendCommandsOnSetup) {
 }
 
 TEST(MillPanelHeaterGen2Test, AlwaysOffWaitsForFirstValidStatusFrame) {
+  reset_application();
   MockUARTComponent uart;
   TestableMillPanelHeaterGen2 heater;
   heater.set_uart_parent(&uart);
@@ -51,6 +52,11 @@ TEST(MillPanelHeaterGen2Test, AlwaysOffWaitsForFirstValidStatusFrame) {
   while (uart.available() != 0) {
     heater.loop();
   }
+  // The startup command waits a moment after the first status frame.
+  EXPECT_TRUE(uart.tx.empty());
+  delay(501);  // NOLINT
+  App.scheduler.call(millis());
+  reset_application();
 
   const std::vector<uint8_t> expected{
       0x5A, 0x00, 0x10, 0x06, 0x00, 0x47, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5D, 0x5B,
@@ -59,6 +65,7 @@ TEST(MillPanelHeaterGen2Test, AlwaysOffWaitsForFirstValidStatusFrame) {
 }
 
 TEST(MillPanelHeaterGen2Test, AlwaysOnWaitsForFirstValidStatusFrame) {
+  reset_application();
   MockUARTComponent uart;
   TestableMillPanelHeaterGen2 heater;
   heater.set_uart_parent(&uart);
@@ -67,12 +74,18 @@ TEST(MillPanelHeaterGen2Test, AlwaysOnWaitsForFirstValidStatusFrame) {
   heater.setup();
   EXPECT_TRUE(uart.tx.empty());
 
+  // The heater reports off; a heater that is already on gets no command.
   uart.rx = {
-      0x5A, 0x00, 0x11, 0x00, 0x00, 0xC9, 0x00, 0x05, 0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0xF4, 0x5B,
+      0x5A, 0x00, 0x11, 0x00, 0x00, 0xC9, 0x00, 0x05, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF3, 0x5B,
   };
   while (uart.available() != 0) {
     heater.loop();
   }
+  // The startup command waits a moment after the first status frame.
+  EXPECT_TRUE(uart.tx.empty());
+  delay(501);  // NOLINT
+  App.scheduler.call(millis());
+  reset_application();
 
   const std::vector<uint8_t> expected{
       0x5A, 0x00, 0x10, 0x06, 0x00, 0x47, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5E, 0x5B,
@@ -106,7 +119,7 @@ TEST(MillPanelHeaterGen2Test, SendsTemperatureSixDegreeFrame) {
   EXPECT_EQ(uart.tx, expected);
 }
 
-TEST(MillPanelHeaterGen2Test, TemperatureControlWaitsForStatusConfirmation) {
+TEST(MillPanelHeaterGen2Test, TemperatureControlPublishesRequestedTarget) {
   MockUARTComponent uart;
   TestableMillPanelHeaterGen2 heater;
   heater.set_uart_parent(&uart);
@@ -123,7 +136,7 @@ TEST(MillPanelHeaterGen2Test, TemperatureControlWaitsForStatusConfirmation) {
       0x5A, 0x00, 0x10, 0x22, 0x00, 0x46, 0x01, 0x00, 0x0B, 0x00, 0x00, 0x00, 0x00, 0x00, 0x84, 0x5B,
   };
   EXPECT_EQ(uart.tx, expected);
-  EXPECT_FLOAT_EQ(heater.target_temperature, 10.0f);
+  EXPECT_FLOAT_EQ(heater.target_temperature, 11.0f);
   EXPECT_FLOAT_EQ(heater.current_temperature, 21.0f);
   EXPECT_EQ(heater.mode, climate::CLIMATE_MODE_HEAT);
   EXPECT_EQ(heater.action, climate::CLIMATE_ACTION_IDLE);
@@ -180,7 +193,7 @@ TEST(MillPanelHeaterGen2Test, TemperatureControlRejectsValuesOutsideSupportedRan
   EXPECT_TRUE(uart.tx.empty());
 }
 
-TEST(MillPanelHeaterGen2Test, PowerOffControlWaitsForStatusConfirmation) {
+TEST(MillPanelHeaterGen2Test, PowerOffControlPublishesRequestedMode) {
   MockUARTComponent uart;
   TestableMillPanelHeaterGen2 heater;
   heater.set_uart_parent(&uart);
@@ -199,11 +212,11 @@ TEST(MillPanelHeaterGen2Test, PowerOffControlWaitsForStatusConfirmation) {
   EXPECT_EQ(uart.tx, expected);
   EXPECT_FLOAT_EQ(heater.target_temperature, 11.0f);
   EXPECT_FLOAT_EQ(heater.current_temperature, 21.0f);
-  EXPECT_EQ(heater.mode, climate::CLIMATE_MODE_HEAT);
-  EXPECT_EQ(heater.action, climate::CLIMATE_ACTION_IDLE);
+  EXPECT_EQ(heater.mode, climate::CLIMATE_MODE_OFF);
+  EXPECT_EQ(heater.action, climate::CLIMATE_ACTION_OFF);
 }
 
-TEST(MillPanelHeaterGen2Test, PowerOnControlWaitsForStatusConfirmation) {
+TEST(MillPanelHeaterGen2Test, PowerOnControlPublishesRequestedMode) {
   MockUARTComponent uart;
   TestableMillPanelHeaterGen2 heater;
   heater.set_uart_parent(&uart);
@@ -222,11 +235,12 @@ TEST(MillPanelHeaterGen2Test, PowerOnControlWaitsForStatusConfirmation) {
   EXPECT_EQ(uart.tx, expected);
   EXPECT_FLOAT_EQ(heater.target_temperature, 11.0f);
   EXPECT_FLOAT_EQ(heater.current_temperature, 21.0f);
-  EXPECT_EQ(heater.mode, climate::CLIMATE_MODE_OFF);
-  EXPECT_EQ(heater.action, climate::CLIMATE_ACTION_OFF);
+  EXPECT_EQ(heater.mode, climate::CLIMATE_MODE_HEAT);
+  EXPECT_EQ(heater.action, climate::CLIMATE_ACTION_IDLE);
 }
 
-TEST(MillPanelHeaterGen2Test, CombinedControlSendsModeBeforeTemperatureAndWaitsForStatusConfirmation) {
+TEST(MillPanelHeaterGen2Test, CombinedControlSendsModeBeforeTemperature) {
+  reset_application();
   MockUARTComponent uart;
   TestableMillPanelHeaterGen2 heater;
   heater.set_uart_parent(&uart);
@@ -239,16 +253,20 @@ TEST(MillPanelHeaterGen2Test, CombinedControlSendsModeBeforeTemperatureAndWaitsF
   call.set_mode(climate::CLIMATE_MODE_HEAT);
   call.set_target_temperature(12.0f);
   heater.control(call);
+  // The temperature command follows the mode command after a short delay.
+  delay(301);  // NOLINT
+  App.scheduler.call(millis());
+  reset_application();
 
   const std::vector<uint8_t> expected{
       0x5A, 0x00, 0x10, 0x06, 0x00, 0x47, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5E, 0x5B,
       0x5A, 0x00, 0x10, 0x22, 0x00, 0x46, 0x01, 0x00, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x85, 0x5B,
   };
   EXPECT_EQ(uart.tx, expected);
-  EXPECT_FLOAT_EQ(heater.target_temperature, 11.0f);
+  EXPECT_FLOAT_EQ(heater.target_temperature, 12.0f);
   EXPECT_FLOAT_EQ(heater.current_temperature, 21.0f);
-  EXPECT_EQ(heater.mode, climate::CLIMATE_MODE_OFF);
-  EXPECT_EQ(heater.action, climate::CLIMATE_ACTION_OFF);
+  EXPECT_EQ(heater.mode, climate::CLIMATE_MODE_HEAT);
+  EXPECT_EQ(heater.action, climate::CLIMATE_ACTION_IDLE);
 }
 
 TEST(MillPanelHeaterGen2Test, UpdatesStateFromStatusFrame) {
