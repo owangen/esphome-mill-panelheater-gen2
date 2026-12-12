@@ -17,6 +17,8 @@ AUTO_LOAD = ["climate", "select", "sensor"]
 
 CONF_RATED_POWER = "rated_power"
 CONF_RESTORE_MODE_SELECT_ID = "restore_mode_select_id"
+CONF_STATUS_REQUEST_INTERVAL = "status_request_interval"
+CONF_WIFI_LIGHT = "wifi_light"
 
 mill_panelheater_gen2_ns = cg.esphome_ns.namespace("mill_panelheater_gen2")
 MillPanelHeaterGen2 = mill_panelheater_gen2_ns.class_(
@@ -41,6 +43,15 @@ CONFIG_SCHEMA = cv.All(
         {
             cv.GenerateID(CONF_RESTORE_MODE_SELECT_ID): cv.declare_id(RestoreModeSelect),
             cv.Optional(CONF_RATED_POWER): cv.positive_not_null_float,
+            # Oil heaters only report a status when something changes: poll them at this interval.
+            # Not needed for panel heaters.
+            # Drive the heater's WiFi light: connected while the network and Home Assistant (or
+            # another API client) are connected, not connected otherwise.
+            cv.Optional(CONF_WIFI_LIGHT, default=False): cv.boolean,
+            cv.Optional(CONF_STATUS_REQUEST_INTERVAL): cv.All(
+                cv.positive_time_period_milliseconds,
+                cv.Range(min=cv.TimePeriod(seconds=1)),
+            ),
             cv.Optional(CONF_POWER): sensor.sensor_schema(
                 unit_of_measurement=UNIT_WATT,
                 accuracy_decimals=0,
@@ -86,6 +97,11 @@ async def to_code(config):
     )
     cg.add(restore_select.set_parent(var))
     cg.add(var.set_restore_mode_select(restore_select))
+
+    cg.add(var.set_wifi_light(config[CONF_WIFI_LIGHT]))
+
+    if CONF_STATUS_REQUEST_INTERVAL in config:
+        cg.add(var.set_status_request_interval(config[CONF_STATUS_REQUEST_INTERVAL]))
 
     if CONF_POWER in config:
         power_sensor = await sensor.new_sensor(config[CONF_POWER])

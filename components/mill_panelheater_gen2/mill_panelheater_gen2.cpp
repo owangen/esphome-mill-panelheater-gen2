@@ -4,13 +4,25 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
+#include "esphome/core/util.h"
+#ifdef USE_NETWORK
+#include "esphome/components/network/util.h"
+#endif
 
 namespace esphome::mill_panelheater_gen2 {
 
 static const char *const TAG = "mill_panelheater_gen2.climate";
+
+// WiFi light sequences as the original WiFi module sends them; each step goes out 250 ms apart.
+using WifiLightStep = MillPanelHeaterGen2::WifiLightStep;
+static constexpr WifiLightStep WIFI_LIGHT_CONNECTED[] = {
+    {true, 0x02, 0}, {true, 0x02, 0}, {true, 0x04, 0}, {false, 0x52, 0x01}};
+static constexpr WifiLightStep WIFI_LIGHT_NOT_CONNECTED[] = {
+    {false, 0x52, 0x00}, {true, 0x05, 0}, {true, 0x03, 0}, {true, 0x03, 0}};
 
 void MillPanelHeaterGen2::setup() {
   ESP_LOGD(TAG, "MillPanelHeaterGen2 initialization...");
@@ -66,6 +78,25 @@ void MillPanelHeaterGen2::setup() {
   if (this->startup_command_pending_) {
     ESP_LOGD(TAG, "Startup command queued until the first valid heater status frame");
   }
+
+  if (this->wifi_light_) {
+    this->set_timeout("wifi_light_start", STATUS_REQUEST_START_DELAY_MS, [this]() {
+      this->set_interval("wifi_light", WIFI_LIGHT_STEP_MS, [this]() { this->update_wifi_light_(); });
+    });
+  }
+
+  if (this->status_request_interval_ > 0) {
+    this->set_timeout("status_request_start", STATUS_REQUEST_START_DELAY_MS, [this]() {
+      this->send_status_request_();
+      this->set_interval("status_request", this->status_request_interval_, [this]() {
+        // Commands close together can upset the heater's controller: skip this request when a
+        // command went out just before it.
+        if (millis() - this->last_command_time_ >= STATUS_REQUEST_COMMAND_GAP_MS) {
+          this->send_status_request_();
+        }
+      });
+    });
+  }
 }
 
 RestoreMode RestoreModeSelect::load() {
@@ -101,6 +132,10 @@ void MillPanelHeaterGen2::dump_config() {
   ESP_LOGCONFIG(TAG, "MillPanelHeaterGen2:");
   LOG_CLIMATE("", "MillPanelHeaterGen2 Climate", this);
   LOG_SENSOR("  ", "Estimated Power", this->power_sensor_);
+  ESP_LOGCONFIG(TAG, "  WiFi light: %s", YESNO(this->wifi_light_));
+  if (this->status_request_interval_ > 0) {
+    ESP_LOGCONFIG(TAG, "  Status request interval: %u ms", static_cast<unsigned>(this->status_request_interval_));
+  }
   if (this->power_sensor_ != nullptr) {
     ESP_LOGCONFIG(TAG, "  Rated power: %.0f W", this->rated_power_);
   }
@@ -126,11 +161,13 @@ void MillPanelHeaterGen2::loop() {
     return;
   }
 
-  if (this->received_data_[FRAME_LENGTH_POS] != STATUS_FRAME_LENGTH ||
-      this->received_length_ != STATUS_FRAME_LENGTH - FRAME_OVERHEAD_SIZE) {
-    ESP_LOGW(TAG, "Rejecting C9 status frame: declared length=%u, payload length=%u; expected %u and %u",
-             this->received_data_[FRAME_LENGTH_POS], static_cast<unsigned>(this->received_length_),
-             static_cast<unsigned>(STATUS_FRAME_LENGTH), static_cast<unsigned>(STATUS_FRAME_LENGTH - FRAME_OVERHEAD_SIZE));
+  const size_t declared_length = this->received_data_[FRAME_LENGTH_POS];
+  const bool extended = declared_length == EXTENDED_STATUS_FRAME_LENGTH;
+  if ((declared_length != STATUS_FRAME_LENGTH && !extended) ||
+      this->received_length_ != declared_length - FRAME_OVERHEAD_SIZE) {
+    ESP_LOGW(TAG, "Rejecting C9 status frame: declared length=%u, payload length=%u; expected %u or %u",
+             static_cast<unsigned>(declared_length), static_cast<unsigned>(this->received_length_),
+             static_cast<unsigned>(STATUS_FRAME_LENGTH), static_cast<unsigned>(EXTENDED_STATUS_FRAME_LENGTH));
     return;
   }
 
@@ -142,11 +179,17 @@ void MillPanelHeaterGen2::loop() {
     return;
   }
 
-  const uint8_t raw_target_temperature = this->received_data_[TARGET_TEMP_POS];
-  const uint8_t raw_current_temperature = this->received_data_[CURRENT_TEMP_POS];
-  const uint8_t raw_mode = this->received_data_[MODE_POS];
-  const uint8_t raw_action = this->received_data_[ACTION_POS];
-  if (raw_target_temperature < MIN_TARGET_TEMPERATURE || raw_target_temperature > MAX_TARGET_TEMPERATURE) {
+  const uint8_t raw_target_temperature = this->received_data_[extended ? EXTENDED_TARGET_TEMP_POS : TARGET_TEMP_POS];
+  const uint16_t raw_current_temperature =
+      extended ? encode_uint16(this->received_data_[EXTENDED_CURRENT_TEMP_HIGH_POS],
+                               this->received_data_[EXTENDED_CURRENT_TEMP_LOW_POS])
+               : this->received_data_[CURRENT_TEMP_POS];
+  const uint8_t raw_mode = this->received_data_[extended ? EXTENDED_MODE_POS : MODE_POS];
+  const uint8_t raw_action = this->received_data_[extended ? EXTENDED_ACTION_POS : ACTION_POS];
+  // After its controller resets, the oil heater reports target 0 until it receives a new one.
+  const bool target_lost = extended && raw_target_temperature == LOST_TARGET_TEMPERATURE;
+  if (!target_lost &&
+      (raw_target_temperature < MIN_TARGET_TEMPERATURE || raw_target_temperature > MAX_TARGET_TEMPERATURE)) {
     ESP_LOGW(TAG, "Rejecting C9 status frame: target temperature %u is outside supported range %u-%u",
              static_cast<unsigned>(raw_target_temperature), static_cast<unsigned>(MIN_TARGET_TEMPERATURE),
              static_cast<unsigned>(MAX_TARGET_TEMPERATURE));
@@ -164,8 +207,25 @@ void MillPanelHeaterGen2::loop() {
   this->reset_communication_timeout_();
   this->status_clear_warning();
 
-  this->target_temperature = raw_target_temperature;
-  this->current_temperature = raw_current_temperature;
+  const bool known_target_valid = std::isfinite(this->target_temperature) &&
+                                  this->target_temperature >= MIN_TARGET_TEMPERATURE &&
+                                  this->target_temperature <= MAX_TARGET_TEMPERATURE;
+  const auto known_target = known_target_valid ? static_cast<uint8_t>(roundf(this->target_temperature)) : uint8_t{0};
+  if (!target_lost) {
+    this->target_temperature = raw_target_temperature;
+  }
+  this->current_temperature = extended ? raw_current_temperature / 10.0f : raw_current_temperature;
+  if (extended) {
+    // Power level 0 / 1 / 2 = 40 / 60 / 100 % of rated power.
+    static constexpr uint8_t POWER_LEVEL_PERCENT[] = {40, 60, 100};
+    const uint8_t raw_power_level = this->received_data_[EXTENDED_POWER_LEVEL_POS];
+    if (raw_power_level < std::size(POWER_LEVEL_PERCENT)) {
+      this->power_level_percent_ = POWER_LEVEL_PERCENT[raw_power_level];
+    } else {
+      ESP_LOGW(TAG, "Unknown power level %u; assuming full power", static_cast<unsigned>(raw_power_level));
+      this->power_level_percent_ = 100;
+    }
+  }
 
   if (raw_mode == PROTOCOL_MODE_OFF) {
     this->mode = climate::CLIMATE_MODE_OFF;
@@ -180,6 +240,34 @@ void MillPanelHeaterGen2::loop() {
            LOG_STR_ARG(climate::climate_mode_to_string(this->mode)),
            LOG_STR_ARG(climate::climate_action_to_string(this->action)));
   this->publish_state();
+
+  bool target_sent = false;
+  if (target_lost && raw_mode == PROTOCOL_MODE_HEAT && !this->target_restore_sent_ && known_target != 0) {
+    // Restored once per loss and only while on: while off, the target goes out with the next power-on
+    // command (see control()).
+    ESP_LOGI(TAG, "Heater lost its target; restoring %u C", static_cast<unsigned>(known_target));
+    this->send_temperature_command_(known_target);
+    this->target_restore_sent_ = true;
+    target_sent = true;
+  } else if (!target_lost) {
+    this->target_restore_sent_ = false;
+  }
+
+  if (this->target_followup_pending_) {
+    // First status after a 0x52 or a WiFi light sequence. Both put a heater that is on back in its
+    // just-switched-on state, where it runs its element until it receives a temperature command.
+    this->target_followup_pending_ = false;
+    const uint8_t target = target_lost ? known_target : raw_target_temperature;
+    if (raw_mode == PROTOCOL_MODE_HEAT && !target_sent) {
+      if (target != 0) {
+        this->send_temperature_command_(target);
+      } else {
+        // On after a power cut, which cleared the heater's target, and no target known here either.
+        ESP_LOGW(TAG, "Heater is on without a target; switching it off");
+        this->send_power_command_(PROTOCOL_MODE_OFF);
+      }
+    }
+  }
 
   if (this->startup_command_pending_ && !this->startup_command_in_flight_) {
     const bool mode_matches =
@@ -233,7 +321,8 @@ void MillPanelHeaterGen2::publish_power_state_() {
     return;
   }
 
-  const float power = this->action == climate::CLIMATE_ACTION_HEATING ? this->rated_power_ : 0.0f;
+  const float power =
+      this->action == climate::CLIMATE_ACTION_HEATING ? this->rated_power_ * this->power_level_percent_ / 100.0f : 0.0f;
   this->power_sensor_->publish_state(power);
 }
 
@@ -269,6 +358,11 @@ void MillPanelHeaterGen2::receive_byte_() {
     ESP_LOGD(TAG, "Discarding incomplete frame after receive timeout: payload_length=%u, expected_payload_length=%u",
              static_cast<unsigned>(this->received_length_), static_cast<unsigned>(this->expected_payload_length_));
     this->reset_receive_state_();
+  }
+
+  if (this->skip_remaining_ > 0) {
+    this->skip_remaining_--;
+    return;
   }
 
   if (!this->receive_in_progress_) {
@@ -309,9 +403,16 @@ void MillPanelHeaterGen2::receive_byte_() {
 
   if (this->received_length_ == FRAME_LENGTH_POS + 1) {
     const size_t declared_frame_length = this->received_data_[FRAME_LENGTH_POS];
-    if (declared_frame_length < MIN_FRAME_LENGTH ||
-        declared_frame_length > this->received_data_.size() + FRAME_OVERHEAD_SIZE) {
+    if (declared_frame_length < MIN_FRAME_LENGTH) {
       ESP_LOGW(TAG, "Rejecting frame with invalid declared length %u", static_cast<unsigned>(declared_frame_length));
+      this->reset_receive_state_();
+      return;
+    }
+    if (declared_frame_length > this->received_data_.size() + FRAME_OVERHEAD_SIZE) {
+      // Oil heaters answer the first short light command after they boot with a 133-byte frame.
+      // Skip it whole, so bytes inside it cannot be taken for the start of a frame.
+      ESP_LOGD(TAG, "Skipping %u-byte frame", static_cast<unsigned>(declared_frame_length));
+      this->skip_remaining_ = declared_frame_length - this->received_length_ - 1;
       this->reset_receive_state_();
       return;
     }
@@ -392,6 +493,7 @@ void MillPanelHeaterGen2::control(const climate::ClimateCall &call) {
 
   bool state_changed = false;
   bool mode_command_sent = false;
+  bool power_on_command_sent = false;
   if (requested_mode.has_value()) {
     switch (*requested_mode) {
       case climate::CLIMATE_MODE_OFF:
@@ -405,6 +507,7 @@ void MillPanelHeaterGen2::control(const climate::ClimateCall &call) {
       case climate::CLIMATE_MODE_HEAT:
         this->send_power_command_(PROTOCOL_MODE_HEAT);
         mode_command_sent = true;
+        power_on_command_sent = true;
         this->mode = climate::CLIMATE_MODE_HEAT;
         this->action = climate::CLIMATE_ACTION_IDLE;
         state_changed = true;
@@ -429,6 +532,14 @@ void MillPanelHeaterGen2::control(const climate::ClimateCall &call) {
     this->target_temperature = temperature;
     state_changed = true;
     ESP_LOGD(TAG, "Temperature command sent; awaiting C9 status confirmation");
+  } else if (power_on_command_sent && std::isfinite(this->target_temperature) &&
+             this->target_temperature >= MIN_TARGET_TEMPERATURE && this->target_temperature <= MAX_TARGET_TEMPERATURE) {
+    // Without a temperature command after power-on, the heater runs its element regardless of the
+    // target (see loop()). Send the current target.
+    const auto temperature = static_cast<uint8_t>(roundf(this->target_temperature));
+    ESP_LOGD(TAG, "Sending the current target %u C after the power-on command", static_cast<unsigned>(temperature));
+    this->set_timeout("deferred_temperature_command", TEMPERATURE_COMMAND_DELAY_MS,
+                      [this, temperature]() { this->send_temperature_command_(temperature); });
   }
 
   // Persist the requested climate state immediately. A hard power loss can occur before the
@@ -455,6 +566,77 @@ void MillPanelHeaterGen2::send_temperature_command_(uint8_t temperature) {
   this->send_command_(PAYLOAD, TEMPERATURE_COMMAND_VALUE_POS, temperature);
 }
 
+void MillPanelHeaterGen2::send_status_request_() {
+  // The heater answers every long command with a status frame. While it is on, repeat its target:
+  // any other command makes a heater that is on run its element until it receives a target.
+  if (this->mode == climate::CLIMATE_MODE_HEAT && std::isfinite(this->target_temperature) &&
+      this->target_temperature >= MIN_TARGET_TEMPERATURE && this->target_temperature <= MAX_TARGET_TEMPERATURE) {
+    this->send_temperature_command_(static_cast<uint8_t>(roundf(this->target_temperature)));
+    return;
+  }
+  // Otherwise the command for the heater's WiFi light, repeating the light state the component
+  // shows: "connected" unless wifi_light says otherwise. The reply decides what follows.
+  this->target_followup_pending_ = true;
+  static constexpr std::array<uint8_t, COMMAND_PAYLOAD_SIZE> PAYLOAD{
+      0x00, 0x10, 0x01, 0x00, 0x52, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  };
+  const bool connected = !this->wifi_light_ || !this->wifi_light_shown_valid_ || this->wifi_light_shown_connected_;
+  this->send_command_(PAYLOAD, STATUS_REQUEST_VALUE_POS, connected ? 0x01 : 0x00);
+}
+
+bool MillPanelHeaterGen2::wifi_light_connected_() const {
+#ifdef USE_NETWORK
+  return network::is_connected() && remote_is_connected();
+#else
+  return false;
+#endif
+}
+
+void MillPanelHeaterGen2::update_wifi_light_() {
+  if (this->wifi_light_steps_ == nullptr) {
+    const bool connected = this->wifi_light_connected_();
+    if (this->wifi_light_shown_valid_ && connected == this->wifi_light_shown_connected_) {
+      return;
+    }
+    ESP_LOGD(TAG, "WiFi light: %s", connected ? "connected" : "not connected");
+    this->wifi_light_shown_valid_ = true;
+    this->wifi_light_shown_connected_ = connected;
+    this->wifi_light_steps_ = connected ? WIFI_LIGHT_CONNECTED : WIFI_LIGHT_NOT_CONNECTED;
+    this->wifi_light_step_count_ = connected ? std::size(WIFI_LIGHT_CONNECTED) : std::size(WIFI_LIGHT_NOT_CONNECTED);
+    this->wifi_light_step_index_ = 0;
+  }
+
+  const WifiLightStep &step = this->wifi_light_steps_[this->wifi_light_step_index_++];
+  if (step.is_short) {
+    this->send_short_command_(step.command);
+  } else {
+    std::array<uint8_t, COMMAND_PAYLOAD_SIZE> payload{
+        0x00, 0x10, 0x01, 0x00, step.command, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+    this->send_command_(payload, STATUS_REQUEST_VALUE_POS, step.value);
+  }
+
+  if (this->wifi_light_step_index_ >= this->wifi_light_step_count_) {
+    this->wifi_light_steps_ = nullptr;
+    // What follows depends on whether the heater is on; let its next status frame decide, since the
+    // component may not have heard from it yet.
+    this->target_followup_pending_ = true;
+  }
+}
+
+void MillPanelHeaterGen2::send_short_command_(uint8_t command) {
+  // 5A 00 0A 01 00 <command> <check word> <checksum> 5B; the check word is fixed per command.
+  std::array<uint8_t, 10> frame{START_MARKER, 0x00, 0x0A, 0x01, 0x00, command, 0x00, 0x00, 0x00, END_MARKER};
+  frame[6] = static_cast<uint8_t>(0xF0 | (command - 0x02));
+  frame[7] = static_cast<uint8_t>(((command - 0x02) << 4) | 0x0F);
+  frame[8] = checksum(frame.data() + 1, 7);
+  char hex_buffer[format_hex_pretty_size(frame.size())];
+  ESP_LOGD(TAG, "TX frame: bytes=%s, length=%u",
+           format_hex_pretty_to(hex_buffer, frame.data(), frame.size(), '.'), static_cast<unsigned>(frame.size()));
+  this->write_array(frame);
+  this->last_command_time_ = millis();
+}
+
 void MillPanelHeaterGen2::send_command_(std::array<uint8_t, COMMAND_PAYLOAD_SIZE> payload, size_t value_position,
                                         uint8_t value) {
   ESP_LOGV(TAG, "Sending serial command");
@@ -471,6 +653,7 @@ void MillPanelHeaterGen2::send_command_(std::array<uint8_t, COMMAND_PAYLOAD_SIZE
   ESP_LOGD(TAG, "TX frame: bytes=%s, length=%u",
            format_hex_pretty_to(hex_buffer, frame.data(), frame.size(), '.'), static_cast<unsigned>(frame.size()));
   this->write_array(frame);
+  this->last_command_time_ = millis();
 }
 
 uint8_t MillPanelHeaterGen2::checksum(const uint8_t *data, size_t length) {
