@@ -5,10 +5,12 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <new>
 #include <vector>
 
 #include "esphome/components/mill_panelheater_gen2/mill_panelheater_gen2.h"
 #include "esphome/components/uart/uart_component.h"
+#include "esphome/core/application.h"
 
 namespace esphome::mill_panelheater_gen2::testing {
 
@@ -44,6 +46,16 @@ class TestableMillPanelHeaterGen2 : public MillPanelHeaterGen2 {
  public:
   void send_power_command(uint8_t command) { this->send_power_command_(command); }
   void send_temperature_command(uint8_t command) { this->send_temperature_command_(command); }
+  void send_status_request() { this->send_status_request_(); }
+  void update_wifi_light() { this->update_wifi_light_(); }
+  void send_short_command(uint8_t command) { this->send_short_command_(command); }
 };
+
+// Tests leave timeouts behind for heaters that no longer exist. Call this before running the
+// scheduler in a test, and again at its end.
+inline void reset_application() {
+  App.~Application();
+  new (&App) Application();
+}
 
 }  // namespace esphome::mill_panelheater_gen2::testing
